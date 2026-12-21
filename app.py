@@ -48,11 +48,16 @@ ERROR_MESSAGES = {
 }
 
 
+def request_data():
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+
 def request_lang():
     """Bepaalt de taal voor foutmeldingen uit de JSON-body of query string."""
-    data = request.get_json(silent=True) or {}
+    data = request_data()
     lang = data.get('lang') or request.args.get('lang') or DEFAULT_LANG
-    return lang if lang in ERROR_MESSAGES else DEFAULT_LANG
+    return lang if isinstance(lang, str) and lang in ERROR_MESSAGES else DEFAULT_LANG
 
 
 def api_error(key, status):
@@ -178,6 +183,7 @@ def cleanup_loop():
 
 
 def start_background_tasks():
+    cleanup_stale_games()
     threading.Thread(target=cleanup_loop, daemon=True, name='cleanup-loop').start()
 
 
@@ -268,7 +274,7 @@ def heartbeat(game_code):
         game = storage.games.get(game_code)
         if game is None:
             return api_error('game_not_found', 404)
-        data = request.get_json(silent=True) or {}
+        data = request_data()
         token = data.get('token')
         if game.token != token:
             return api_error('not_authorized', 401)
@@ -281,9 +287,12 @@ def heartbeat(game_code):
 def link_display(game_code):
     """Koppelt een fysiek TV-scherm (via de 4-lettercode) aan een spel."""
     game_code = game_code.upper()
-    data = request.get_json(silent=True) or {}
+    data = request_data()
     token = data.get('token')
-    display_code = data.get('display_code', '').upper()
+    display_code = data.get('display_code', '')
+    if not isinstance(display_code, str):
+        display_code = ''
+    display_code = display_code.upper()
 
     with storage.lock:
         game = storage.games.get(game_code)
@@ -318,9 +327,12 @@ def link_display(game_code):
 def unlink_display(game_code):
     """Ontkoppelt een TV-scherm zodat het weer terug naar het koppelscherm gaat."""
     game_code = game_code.upper()
-    data = request.get_json(silent=True) or {}
+    data = request_data()
     token = data.get('token')
-    display_code = data.get('display_code', '').upper()
+    display_code = data.get('display_code', '')
+    if not isinstance(display_code, str):
+        display_code = ''
+    display_code = display_code.upper()
 
     with storage.lock:
         game = storage.games.get(game_code)
@@ -328,9 +340,13 @@ def unlink_display(game_code):
             return api_error('game_not_found', 404)
         if game.token != token:
             return api_error('not_authorized', 401)
+        if (
+            display_code not in game.linked_displays
+            or storage.display_to_game.get(display_code) != game_code
+        ):
+            return api_error('invalid_display_code', 400)
 
-        if display_code in game.linked_displays:
-            game.linked_displays.remove(display_code)
+        game.linked_displays.remove(display_code)
         storage.display_to_game.pop(display_code, None)
         storage.pending_displays.add(display_code)
 
@@ -343,17 +359,20 @@ def unlink_display(game_code):
 def disconnect(game_code):
     """Beëindigt de sessie en stuurt alle gekoppelde TV's terug naar het startscherm."""
     game_code = game_code.upper()
-    data = request.get_json(silent=True) or {}
+    data = request_data()
     token = data.get('token')
 
     with storage.lock:
         game = storage.games.get(game_code)
-        if game is not None and game.token == token:
-            for d_code in list(game.linked_displays):
-                storage.display_to_game.pop(d_code, None)
-                storage.pending_displays.add(d_code)
-            storage.games.pop(game_code, None)
-            storage.save()
+        if game is None:
+            return api_error('game_not_found', 404)
+        if game.token != token:
+            return api_error('not_authorized', 401)
+        for d_code in list(game.linked_displays):
+            storage.display_to_game.pop(d_code, None)
+            storage.pending_displays.add(d_code)
+        storage.games.pop(game_code, None)
+        storage.save()
     return jsonify({"status": "disconnected"})
 
 
@@ -361,7 +380,7 @@ def disconnect(game_code):
 def game_action(game_code):
     """Verwerkt acties van de operator (getal trekken, herstellen, reset, thema wijzigen)."""
     game_code = game_code.upper()
-    data = request.get_json(silent=True) or {}
+    data = request_data()
     token = data.get('token')
     action = data.get('action')
     number = data.get('number')
@@ -377,10 +396,15 @@ def game_action(game_code):
 
         if action == 'call':
             if number is not None:
-                try:
-                    num = int(number)
-                except (ValueError, TypeError):
+                if isinstance(number, bool) or (
+                    isinstance(number, float) and not number.is_integer()
+                ):
                     num = None
+                else:
+                    try:
+                        num = int(number)
+                    except (ValueError, TypeError):
+                        num = None
                 if num is not None and 1 <= num <= 90 and num not in game.called_numbers:
                     game.called_numbers.append(num)
         elif action == 'undo':
@@ -435,8 +459,6 @@ def display_state(display_code):
 
 
 if __name__ == '__main__':
-    # Ruim bij het opstarten alvast verlopen spellen op
-    cleanup_stale_games()
     # Achtergrondtaak die verlopen spellen periodiek opruimt.
     # WERKZEUG_RUN_MAIN is alleen 'true' in het echte serverproces (niet de reloader),
     # zodat de thread niet dubbel wordt gestart bij debug=True.
